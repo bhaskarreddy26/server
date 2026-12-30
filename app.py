@@ -21,7 +21,8 @@ from supabasedatapipeline.github_profile_render.ingestor import GithubProfileDis
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from quart_trio import QuartTrio  # Required for Quart with APScheduler
 import httpx
-from utils.logging_file import logger
+import logging
+from utils.logging_file import logger, log_webhook_event
 from utils.connect_db import connect_db
 from utils.helpers import *
 from quart_cors import cors
@@ -249,22 +250,61 @@ async def register(discord_userdata):
 
 @app.route("/github/events", methods = ['POST'])
 async def event_handler():
+    event_type = None
+    delivery_id = None
+    data = None
     try:
         data = await request.json
+        event_type = request.headers.get("X-GitHub-Event")
+        delivery_id = request.headers.get("X-GitHub-Delivery")
 
-        logger.info(f"Webhook Received - {data}")
+        log_webhook_event(
+            "webhook_received",
+            event_type=event_type,
+            delivery_id=delivery_id,
+            payload=data,
+        )
 
         secret_key = os.getenv("WEBHOOK_SECRET")
 
         verification_result, error_message = await verify_github_webhook(request,secret_key)
+        if not verification_result:
+            log_webhook_event(
+                "webhook_verification_failed",
+                event_type=event_type,
+                delivery_id=delivery_id,
+                payload=data,
+                status="unverified",
+                error=error_message,
+                level=logging.WARNING,
+            )
 
         postgres_client = ServerQueries()
-        event_type = request.headers.get("X-GitHub-Event")
-        await dispatch_event(event_type, data, postgres_client)
+        dispatch_result = await dispatch_event(
+            event_type, data, postgres_client, delivery_id=delivery_id
+        )
+
+        log_webhook_event(
+            "webhook_processed",
+            event_type=event_type,
+            delivery_id=delivery_id,
+            payload=data,
+            status="error" if dispatch_result else "ok",
+            error=dispatch_result,
+            level=logging.ERROR if dispatch_result else logging.INFO,
+        )
 
         return data
     except Exception as e:
-        logger.error(e)
+        log_webhook_event(
+            "webhook_error",
+            event_type=event_type,
+            delivery_id=delivery_id,
+            payload=data,
+            status="error",
+            error=e,
+            level=logging.ERROR,
+        )
         return "Server Error"
 
 
